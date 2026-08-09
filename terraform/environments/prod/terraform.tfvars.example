@@ -1,0 +1,37 @@
+# Production Environment Configuration
+# Copy this file to terraform.tfvars and fill in real values
+
+aws_region            = "ap-south-1"
+environment           = "prod"
+project_name          = "ai-engineering-buddy"
+
+# VPC
+vpc_cidr             = "10.2.0.0/16"
+private_subnet_cidrs = ["10.2.1.0/24", "10.2.2.0/24", "10.2.3.0/24"]
+public_subnet_cidrs  = ["10.2.101.0/24", "10.2.102.0/24", "10.2.103.0/24"]
+
+# EKS
+cluster_version       = "1.30"
+node_instance_types   = ["t3.large"]
+node_group_min_size   = 3
+node_group_max_size   = 10
+node_group_desired_size = 3
+
+# RDS
+rds_instance_class    = "db.r6g.large"
+rds_allocated_storage = 100
+rds_multi_az          = true
+
+# Redis
+redis_node_type       = "cache.r6g.large"
+redis_num_cache_nodes = 2
+
+# Ingress (set domain only if you have one)
+domain_name          = ""
+create_route53_zone  = false
+
+# Tags
+tags = {
+  Environment = "prod"
+  CostCenter  = "production"
+}

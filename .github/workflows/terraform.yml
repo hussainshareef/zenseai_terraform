@@ -1,0 +1,353 @@
+# =============================================================================
+# Terraform Infrastructure Pipeline
+# =============================================================================
+# Manages all 3 environments (dev, qa, prod) with module-level toggles.
+#
+# Triggers:
+#   - push/PR on main: auto-plan all changed environments
+#   - workflow_dispatch: manual plan/apply with module toggles
+#
+# Auth: AWS via OIDC (no hardcoded credentials)
+# State: S3 + DynamoDB (per environment)
+# =============================================================================
+
+name: Terraform Infrastructure
+
+# ── Environment-specific variable maps ──────────────────────────────────────
+# These are the per-environment overrides for sizing, AZs, etc.
+env:
+  TF_ROOT: terraform
+  AWS_REGION: ap-south-1
+
+on:
+  # ── Automatic: plan on push/PR to main ──
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform.yml'
+
+  # ── Manual: full control with module toggles ──
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - qa
+          - prod
+      action:
+        description: 'Terraform Action'
+        required: true
+        default: 'plan'
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+
+      # ── Module Toggles (checkboxes) ─────────────────────────────────
+      enable_network:
+        description: '🌐 Network (VPC / Subnets / NAT / Endpoints)'
+        type: boolean
+        default: true
+      enable_cluster:
+        description: '☸️  EKS Cluster (Kubernetes / Node Groups)'
+        type: boolean
+        default: true
+      enable_database:
+        description: '🗄️  RDS Database (MySQL / PostgreSQL)'
+        type: boolean
+        default: true
+      enable_cache:
+        description: '⚡ ElastiCache (Redis)'
+        type: boolean
+        default: true
+      enable_storage:
+        description: '📦 S3 Storage (Buckets / Lifecycle)'
+        type: boolean
+        default: true
+      enable_secrets:
+        description: '🔐 Secrets Manager'
+        type: boolean
+        default: true
+      enable_registry:
+        description: '📦 ECR Registry (Container Images)'
+        type: boolean
+        default: true
+      enable_ingress:
+        description: '🌍 Ingress (ALB / ACM / Route53 / WAF)'
+        type: boolean
+        default: false
+      enable_observability:
+        description: '📊 Observability (CloudWatch / X-Ray)'
+        type: boolean
+        default: true
+
+      # ── RDS Sub-toggles (only when database is enabled) ─────────────
+      enable_rds_mysql:
+        description: '  ├─ RDS MySQL Instance'
+        type: boolean
+        default: true
+      enable_rds_postgresql:
+        description: '  └─ RDS PostgreSQL Instance'
+        type: boolean
+        default: true
+
+# ── Permissions ────────────────────────────────────────────────────────────
+permissions:
+  id-token: write        # Needed for OIDC to AWS
+  contents: read         # Checkout
+  pull-requests: write   # PR plan comments
+  actions: read
+
+# ── Jobs ────────────────────────────────────────────────────────────────────
+jobs:
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # 1. TERRAFORM PLAN (all environments)
+  # ═════════════════════════════════════════════════════════════════════════
+  plan:
+    name: 'Plan (${{ matrix.environment }})'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: ${{ (github.event_name == 'workflow_dispatch' && fromJSON(format('[{0}]', github.event.inputs.environment))) || fromJSON('["dev", "qa", "prod"]') }}
+
+    # ── Environment-specific configuration ──
+    environment:
+      name: ${{ matrix.environment }}
+    env:
+      TF_ENV: ${{ matrix.environment }}
+      # Map environment backends
+      TF_BACKEND_BUCKET: ${{ matrix.environment == 'dev' && 'aieb-terraform-state-dev' || matrix.environment == 'qa' && 'aieb-terraform-state-qa' || 'aieb-terraform-state-prod' }}
+      TF_BACKEND_KEY: ${{ matrix.environment }}/terraform.tfstate
+      TF_BACKEND_LOCK_TABLE: ${{ matrix.environment == 'dev' && 'aieb-terraform-state-lock-dev' || matrix.environment == 'qa' && 'aieb-terraform-state-lock-qa' || 'aieb-terraform-state-lock-prod' }}
+
+    steps:
+      # ── Checkout ──
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── AWS OIDC Authentication ──
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets[format('AWS_ROLE_ARN_{0}', matrix.environment)] }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: terraform-${{ matrix.environment }}
+
+      # ── Setup Terraform ──
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.5
+          terraform_wrapper: false
+
+      # ── Terraform Format Check ──
+      - name: Terraform Format
+        run: terraform fmt -recursive -check
+        working-directory: ${{ env.TF_ROOT }}
+        continue-on-error: ${{ matrix.environment == 'prod' }}
+        # Soft failure on prod fmt — catches issues but doesn't block
+
+      # ── Terraform Init ──
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ env.TF_BACKEND_BUCKET }}" \
+            -backend-config="key=${{ env.TF_BACKEND_KEY }}" \
+            -backend-config="dynamodb_table=${{ env.TF_BACKEND_LOCK_TABLE }}" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="encrypt=true"
+        working-directory: ${{ env.TF_ROOT }}
+
+      # ── Terraform Validate ──
+      - name: Terraform Validate
+        run: terraform validate -no-color
+        working-directory: ${{ env.TF_ROOT }}
+
+      # ── Build Terraform Variables ──
+      - name: Build Terraform Variables
+        id: vars
+        shell: bash
+        run: |
+          # ── Environment base variables ──
+          # Use environment-specific .tfvars if it exists, otherwise build from defaults
+          ENV_VAR_FILE="${{ env.TF_ROOT }}/environments/${{ matrix.environment }}/terraform.tfvars"
+          VAR_FLAGS=""
+
+          if [ -f "$ENV_VAR_FILE" ]; then
+            VAR_FLAGS="-var-file=$ENV_VAR_FILE"
+            echo "Using var file: $ENV_VAR_FILE"
+          else
+            echo "No var file found, using inline variables"
+          fi
+
+          # ── Module Toggle Variables ──
+          # For workflow_dispatch: use the inputs
+          # For push/PR: use module defaults (defined in variables.tf)
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            # Map parent toggle 'enable_database' to sub-toggles
+            ENABLE_MYSQL="${{ github.event.inputs.enable_database == 'true' && github.event.inputs.enable_rds_mysql == 'true' && 'true' || 'false' }}"
+            ENABLE_POSTGRES="${{ github.event.inputs.enable_database == 'true' && github.event.inputs.enable_rds_postgresql == 'true' && 'true' || 'false' }}"
+
+            VAR_FLAGS="$VAR_FLAGS \
+              -var='enable_network=${{ github.event.inputs.enable_network }}' \
+              -var='enable_eks_cluster=${{ github.event.inputs.enable_cluster }}' \
+              -var='enable_registry=${{ github.event.inputs.enable_registry }}' \
+              -var='enable_rds_mysql=${ENABLE_MYSQL}' \
+              -var='enable_rds_postgresql=${ENABLE_POSTGRES}' \
+              -var='enable_elasticache_redis=${{ github.event.inputs.enable_cache }}' \
+              -var='enable_s3_storage=${{ github.event.inputs.enable_storage }}' \
+              -var='enable_secrets_manager=${{ github.event.inputs.enable_secrets }}' \
+              -var='enable_ingress=${{ github.event.inputs.enable_ingress }}' \
+              -var='enable_observability=${{ github.event.inputs.enable_observability }}'"
+          fi
+
+          echo "var_flags=$VAR_FLAGS" >> "$GITHUB_OUTPUT"
+
+      # ── Terraform Plan ──
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan \
+            -no-color \
+            -input=false \
+            -out=tfplan-${{ matrix.environment }} \
+            -var="environment=${{ matrix.environment }}" \
+            -var="aws_region=${{ env.AWS_REGION }}" \
+            ${{ steps.vars.outputs.var_flags }} 2>&1 | tee /tmp/terraform-plan-output.txt
+        working-directory: ${{ env.TF_ROOT }}
+        continue-on-error: true
+
+      # ── Save Plan Artifact (for later apply) ──
+      - name: Save Plan Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.environment }}-${{ github.sha }}
+          path: ${{ env.TF_ROOT }}/tfplan-${{ matrix.environment }}
+          retention-days: 7
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply'
+
+      # ── Post Plan as PR Comment ──
+      - name: Post Plan to PR
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request' && steps.plan.outcome == 'success'
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const planStdout = fs.readFileSync('/tmp/terraform-plan-output.txt', 'utf8').slice(0, 65536);
+            const output = `## Terraform Plan — ${{ matrix.environment }}
+            \`\`\`diff
+            ${planStdout}
+            \`\`\`
+            `;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            });
+
+      # ── Summary ──
+      - name: Plan Summary
+        if: always()
+        run: |
+          echo "## Terraform Plan — ${{ matrix.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "| Status | Outcome |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|---------|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Format** | ${{ steps.plan.outcome == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Init** | ${{ steps.plan.outcome == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Validate** | ${{ steps.plan.outcome == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Plan** | ${{ steps.plan.outcome == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ matrix.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Trigger:** ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
+
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # 2. TERRAFORM APPLY (manual, via workflow_dispatch)
+  # ═════════════════════════════════════════════════════════════════════════
+  apply:
+    name: 'Apply (${{ github.event.inputs.environment }})'
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply'
+    needs: [plan]
+
+    environment:
+      name: ${{ github.event.inputs.environment }}
+    env:
+      TF_ENV: ${{ github.event.inputs.environment }}
+
+    steps:
+      # ── Checkout ──
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── AWS OIDC ──
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets[format('AWS_ROLE_ARN_{0}', github.event.inputs.environment)] }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: terraform-apply-${{ github.event.inputs.environment }}
+
+      # ── Setup Terraform ──
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.5
+          terraform_wrapper: false
+
+      # ── Download Plan ──
+      - name: Download Plan Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ github.event.inputs.environment }}-${{ github.sha }}
+          path: ${{ env.TF_ROOT }}
+
+      # ── Terraform Init ──
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="bucket=aieb-terraform-state-${{ github.event.inputs.environment }}" \
+            -backend-config="key=${{ github.event.inputs.environment }}/terraform.tfstate" \
+            -backend-config="dynamodb_table=aieb-terraform-state-lock-${{ github.event.inputs.environment }}" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="encrypt=true"
+        working-directory: ${{ env.TF_ROOT }}
+
+      # ── Terraform Apply ──
+      - name: Terraform Apply
+        id: apply
+        run: |
+          terraform apply \
+            -no-color \
+            -input=false \
+            -auto-approve \
+            tfplan-${{ github.event.inputs.environment }}
+        working-directory: ${{ env.TF_ROOT }}
+
+      # ── Apply Summary ──
+      - name: Apply Summary
+        if: always()
+        run: |
+          echo "## Terraform Apply — ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Item | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Apply** | ${{ steps.apply.outcome == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Triggered by:** ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,29 @@
+# ── Terraform ──────────────────────────────────────────────────────────────
+terraform/.terraform/
+terraform/**/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/**/terraform.tfvars
+terraform/crash.log
+terraform/crash.*.log
+terraform/override.tf
+terraform/override.tf.json
+terraform/terraform.rc
+terraform/.terraformrc
+terraform/tfplan-*
+
+# ── Environment ────────────────────────────────────────────────────────────
+.env
+.env.local
+*.env
+
+# ── IDE ────────────────────────────────────────────────────────────────────
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# ── OS ─────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db

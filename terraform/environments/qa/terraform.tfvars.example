@@ -1,0 +1,37 @@
+# QA Environment Configuration
+# Copy this file to terraform.tfvars and fill in real values
+
+aws_region            = "ap-south-1"
+environment           = "qa"
+project_name          = "ai-engineering-buddy"
+
+# VPC
+vpc_cidr             = "10.1.0.0/16"
+private_subnet_cidrs = ["10.1.1.0/24", "10.1.2.0/24", "10.1.3.0/24"]
+public_subnet_cidrs  = ["10.1.101.0/24", "10.1.102.0/24", "10.1.103.0/24"]
+
+# EKS
+cluster_version       = "1.30"
+node_instance_types   = ["t3.medium"]
+node_group_min_size   = 2
+node_group_max_size   = 5
+node_group_desired_size = 2
+
+# RDS
+rds_instance_class    = "db.t3.large"
+rds_allocated_storage = 50
+rds_multi_az          = true
+
+# Redis
+redis_node_type       = "cache.t3.small"
+redis_num_cache_nodes = 1
+
+# Ingress (set domain only if you have one)
+domain_name          = ""
+create_route53_zone  = false
+
+# Tags
+tags = {
+  Environment = "qa"
+  CostCenter  = "qa"
+}
